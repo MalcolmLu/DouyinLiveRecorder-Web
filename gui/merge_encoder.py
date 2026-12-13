@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import time
 
+import merge_compat
 from merge_queue import file_snapshot
 from platform_utils import sync_directory
 
@@ -102,7 +103,7 @@ def encode(processor, job, record):
     if any(info[1] != infos[0][1] for info in infos):
         raise ValueError("Part codec, resolution or audio parameters differ; parts retained")
     if any(info[2] != infos[0][2] for info in infos):
-        raise ValueError("Part codec initialization differs; parts retained")
+        return merge_compat.encode(processor, job, record, inputs, unchanged, finish)
     duration = sum(info[0] for info in infos)
     temporary = destination.with_name("." + destination.stem + ".merge-" + job["id"][:12] + ".tmp" + destination.suffix)
     state = processor.state_home() if hasattr(processor, 'state_home') else processor.HOME
