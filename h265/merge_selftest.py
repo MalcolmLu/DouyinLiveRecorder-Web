@@ -95,6 +95,27 @@ def main():
         assert state(job)["status"] == "done" and all(not Path(item["path"]).exists() for item in inputs)
         print("PASS published-output crash recovery completes remaining verified deletions without re-merging")
 
+        fixtures = []
+        for rate, level, seconds in [(60, '4.1', 10), (30, '4', 2)]:
+            target = seed / f'mixed-{rate}.mp4'
+            subprocess.run([
+                'ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi', '-i', f'testsrc2=size=160x96:rate={rate}',
+                '-f', 'lavfi', '-i', 'sine=frequency=440:sample_rate=44100', '-t', str(seconds),
+                '-c:v', 'libx265', '-preset', 'ultrafast', '-color_range', 'tv',
+                '-x265-params', f'pools=1:frame-threads=1:log-level=error:info=0:level-idc={level}:keyint=900:scenecut=0',
+                '-c:a', 'aac', '-avoid_negative_ts', 'make_zero', str(target)
+            ], check=True, timeout=60)
+            fixtures.append(target)
+        inputs, job = case("mixed-rates", True)
+        p.encode(job)
+        with p.connect() as db:
+            row = db.execute('SELECT verification,delete_parts FROM merge_jobs WHERE id=?', (job['id'],)).fetchone()
+        proof = json.loads(row['verification'])
+        assert state(job)['status'] == 'done' and not row['delete_parts']
+        assert proof['full_output_decode'] and proof['decoded_video_frames'] == 660
+        assert len(proof['boundaries']) == 2 and all(Path(item['path']).exists() for item in inputs)
+        print('PASS HEVC 60 to 30 fps with a long GOP preserves both parts and every frame')
+
 
 if __name__ == "__main__":
     main()
