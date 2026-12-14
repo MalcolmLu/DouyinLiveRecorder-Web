@@ -252,10 +252,25 @@ def conflicts_with_active(db, identifier, *, exclusive_merge=True):
     return False
 
 
+SCAN_HOME=None
+
+def scan_ready(db):
+    if SCAN_HOME is None or Path(db.execute('PRAGMA database_list').fetchone()[2]) != SCAN_HOME/'queue.sqlite3':
+        return None
+    try:
+        return set(json.loads((SCAN_HOME/'preflight/ready.json').read_text()))
+    except (OSError,ValueError,TypeError):
+        return set()
+
 def next_runnable(db, *, include_published=True):
     statuses = "('published','queued')" if include_published else "('queued')"
     rows = db.execute("SELECT jobs.* FROM jobs LEFT JOIN queue_order ON job_id=jobs.id WHERE status IN " + statuses +
                       " ORDER BY CASE status WHEN 'published' THEN 0 ELSE 1 END,position IS NULL,position,created,jobs.id").fetchall()
+    ready=scan_ready(db)
+    if ready is not None:
+        marker=db.execute('SELECT priority_job_id FROM queue_control WHERE id=1').fetchone()[0]
+        rows=[r for r in rows if r['status']=='published' or
+              (r['id'] in ready and (not marker or r['id']==marker))]
     return next((row for row in rows if not conflicts_with_active(db, row['id'])), None)
 
 
@@ -999,6 +1014,9 @@ class JobControl:
             return False
         with self.connect() as db:
             status = db.execute("SELECT status FROM jobs WHERE id=?", (priority,)).fetchone()
+            ready=scan_ready(db)
+            if status and status[0]=='queued' and ready is not None and priority not in ready:
+                return False
         return bool(status and status["status"] in ("queued", "running", "published"))
 
     def run(self, command, check=False, timeout=None, **kwargs):

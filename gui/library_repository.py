@@ -6,7 +6,7 @@ import time
 from repository import QueueRepository
 from library_policy import retention_details
 from services import DashboardService
-from shared import AppError, Paths
+from shared import AppError, Paths, read_json
 
 
 def reconcile_progress_phases(control, progress_by_job, *, now=None):
@@ -52,22 +52,38 @@ class LibraryRepository(QueueRepository):
             hevc = db.execute('SELECT count(*) FROM library_files WHERE already_hevc=1').fetchone()[0]
             retained = sum(retention_details(row[0])['retained_original'] for row in
                            db.execute("SELECT verification FROM library_files JOIN jobs USING(id) WHERE status='done'"))
-        data = self.jobs(status, search, page, sort=sort, direction=direction)
-        identifiers = [item['id'] for item in data['items']]
-        with self.connect() as db:
+            data = self.jobs(status, search, page, sort=sort, direction=direction)
+            identifiers = [item['id'] for item in data['items']]
+            summary = self.summary()
+            lane = self.paths.config/'h265/preflight'
+            active = read_json(lane/'active.json',{}) or {}
+            ready = set(read_json(lane/'ready.json',[]) or [])
+            if active:
+                row = db.execute("SELECT size,mtime,status FROM jobs WHERE id=?", (active.get('job_id'),)).fetchone()
+                if (not row or row['status'] not in ('queued','preflight','running') or
+                    row['size']!=active.get('size') or row['mtime']!=active.get('mtime') or
+                    time.time()-active.get('updated',0)>45):
+                    active={}
             details = {r['id']: dict(r) for r in db.execute('SELECT * FROM library_files WHERE id IN (' +
                        ','.join('?' for _ in identifiers) + ')', identifiers)} if identifiers else {}
         for item in data['items']:
             item['already_hevc'] = bool(details.get(item['id'], {}).get('already_hevc'))
             item['retry_requested'] = bool(details.get(item['id'], {}).get('retry_requested'))
             item.update(retention_details(details.get(item['id'], {}).get('verification')))
-        dashboard = DashboardService(self.paths, None, None)
+        dashboard = DashboardService(self.paths, None, None, history=True)
         progress_by_job = dashboard.progress_by_job(data['control'])
         reconcile_progress_phases(data['control'], progress_by_job)
-        data.update(enabled=True, label=label, sidecars_retained=sidecars, already_hevc=hevc,
+        for item in data['items']:
+            key=item['id']
+            if item['status'] in ('queued','preflight','running'):
+                if key==active.get('job_id') and key not in progress_by_job:
+                    progress_by_job[key]=active
+                elif key in ready and item['status']=='queued':
+                    progress_by_job[key]=dict(job_id=key,kind='preflight',stage='ready',percent=100)
+        data.update(preflight=active,preflight_ready=len(ready),enabled=True, label=label, sidecars_retained=sidecars, already_hevc=hevc,
                     retained_original=retained,
-                    summary=self.summary(), progress=dashboard.progress(data['control']),
-                    suspended_progress=dashboard.progress(data['control'], suspended=True),
+                    summary=summary, progress=progress_by_job.get(data['control'].get('current_job_id')) or dashboard.progress(data['control']),
+                    suspended_progress=progress_by_job.get(data['control'].get('suspended_job_id')) or dashboard.progress(data['control'], suspended=True),
                     progress_by_job=progress_by_job,
                     log='library/h265/postprocess.log')
         return data

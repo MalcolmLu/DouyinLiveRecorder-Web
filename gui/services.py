@@ -1,5 +1,7 @@
 """Dashboard aggregation and the recorder's shared-file integration."""
 import json
+import math
+import os
 from pathlib import Path
 import re
 import time
@@ -7,8 +9,43 @@ from shared import AppError, read_json, room_id
 
 
 class DashboardService:
-    def __init__(self, paths, config, queue):
+    def __init__(self, paths, config, queue, *, history=False):
         self.paths, self.config, self.queue = paths, config, queue
+        self.history = history
+
+    @staticmethod
+    def history_progress(home, current):
+        identifier = current['job_id']
+        pending = dict(job_id=identifier, kind='verification', stage='packet_check', percent=0)
+        try:
+            state = read_json(home / 'verification-state.json', {}) or {}
+            if state.get('job_id') != identifier or state.get('updated', 0) < current['started_at']:
+                return pending
+            stage = state.get('stage')
+            if stage in ('audio_compare', 'audio_decode', 'complete'):
+                return dict(pending, stage=stage, percent=100, updated=state['updated'])
+            if stage != 'output_decode':
+                return pending
+            pending['stage'] = stage
+            with (home / 'verification-progress.txt').open('rb') as stream:
+                stat = os.fstat(stream.fileno())
+                if stat.st_mtime < current['started_at']:
+                    return pending
+                stream.seek(max(0, stat.st_size - 8192))
+                lines = stream.read(8192).decode(errors='replace').splitlines()
+            end = next((index for index in reversed(range(len(lines))) if lines[index] in
+                        ('progress=continue', 'progress=end')), None)
+            if end is None:
+                return pending
+            fields = dict(line.split('=', 1) for line in lines[:end] if '=' in line)
+            seconds = max(0, int(fields['out_time_us']) / 1000000)
+            duration = float(current['duration'])
+            if not math.isfinite(duration) or duration <= 0:
+                return dict(pending, percent=None)
+            return dict(pending, percent=min(99.99, round(seconds / duration * 100, 2)),
+                        processed_seconds=seconds, duration=duration, updated=stat.st_mtime)
+        except (OSError, KeyError, TypeError, ValueError, OverflowError):
+            return pending
 
     def progress(self, control=None, *, suspended=False, job_id=None):
         control = control or {}
@@ -27,6 +64,8 @@ class DashboardService:
         if not current or (expected and current.get('job_id') != expected):
             return None
         phase = next((w.get('phase') for w in control.get('workers', []) if w.get('job_id') == expected), None)
+        if self.history and phase == 'verifying':
+            return self.history_progress(home, current)
         state = read_json(home / 'verification-state.json', {})
         state_time = state.get('updated')
         state_current = (state.get('job_id') == expected and isinstance(state_time, (int, float)) and

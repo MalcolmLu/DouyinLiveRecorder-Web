@@ -531,7 +531,7 @@ async function loadLibraryQueue(){
   if(data.page)historicalQueue.page=data.page;
   historicalQueue.data=data;$('#library-queue').hidden=!data.enabled;
   renderStorageSavings();
-  if(!data.enabled)return;
+  if(!data.enabled){$('#history-scan-card')?.remove();return;}
   const control=data.control || {}, ready=control.online && control.supported, mode=control.mode || 'running';
   const labels={waiting_prerequisites:'等待先前的分 P 合并完成',waiting_priority:'等待直播任务让出空位',waiting_encoder:'等待转码空位',priority_wait:'正在切换到优先任务',idle:'等待后台任务',encoding:'正在后台转码',preparing:'准备后台转码',verifying:'正在验证完整性',publishing:'正在保存视频',finalizing:'正在完成收尾',paused:'后台转码已暂停',stopped:'后台转码已停止',offline:'后台进程未连接'};
   setText('#library-state',labels[control.phase] || '正在连接后台进程');
@@ -542,7 +542,54 @@ async function loadLibraryQueue(){
   $('#library-concurrency').disabled=historicalQueue.busy || !ready;
   $('#library-concurrency').value=String(control.max_workers || 1);
   const waitNotes={memory:'可用内存不足，暂缓启动新任务。',storage:'可用空间不足，暂缓启动新任务。',primary_busy:'直播任务占用空位，历史任务等待。',primary_unavailable:'等待直播队列连接。',primary_prerequisites:'等待先前的分 P 合并完成。'};
-  setText('#library-concurrency-note',waitNotes[control.parallel_wait_reason] || '一次只转码一个文件；核验期间可开始下一个，直播任务优先。');
+  const lane=data.preflight;
+  const scanStages={probe:'读取流信息和包数',video:'视频逐帧计数',audio_clock:'音频时间戳',audio:'音频逐帧计数',ready:'等待转码'};
+  let card=$('#history-scan-card');
+  if(!card){
+    card=node('section',null,'active-encoding');
+    card.id='history-scan-card';
+    card.setAttribute('aria-label','历史录像独立预检');
+    const text=node('div'),area=node('div',null,'progress-area');
+    const label=node('div',null,'progress-label');
+    label.append(node('span'),node('strong'));
+    const meter=node('progress');meter.max=100;
+    meter.setAttribute('aria-label','当前文件预检进度');
+    area.append(label,meter);
+    text.append(node('span',null,'eyebrow'),node('h2'),node('p',null,'muted'));
+    card.append(text,area);
+    $('#page-jobs .storage-savings').after(card);
+  }
+  const scanning=!!lane?.job_id;
+  const paused=lane?.paused || mode==='paused';
+  const scanStatus=paused?'已暂停':mode==='stopped'?'已停止':scanning?'进行中':'等待任务';
+  card.classList.toggle('is-paused',!!paused);
+  card.querySelector('.eyebrow').textContent='历史录像 · 独立预检 · '+scanStatus;
+  const title=card.querySelector('h2');
+  title.textContent=scanning?lane.name:'暂无正在预检的文件';
+  title.title=title.textContent;
+  const runtime=scanning && lane.updated>=lane.started ? ' · 已用 '+Math.floor((lane.updated-lane.started)/60)+' 分钟（含暂停）':'';
+  card.querySelector('p').textContent='已就绪 '+(data.preflight_ready || 0)+' 项'+(scanning?' · '+bytes(lane.size):'')+runtime;
+  card.querySelector('.progress-label span').textContent=scanning?(scanStages[lane.stage] || '准备中'):scanStatus;
+  const meter=card.querySelector('progress');
+  const pct=scanning && Number.isFinite(lane.percent)?Math.max(0,Math.min(100,lane.percent)):null;
+  card.querySelector('strong').textContent=pct===null?'—':pct.toFixed(2)+'%';
+  if(pct===null)meter.removeAttribute('value');else meter.value=pct;
+  meter.hidden=!scanning;
+  meter.setAttribute('aria-valuetext',pct===null?scanStatus:'预检 '+pct.toFixed(2)+'%');
+  let panel=$('#library-preflight');
+  if(!panel){
+    panel=node('div',null,'queue-sort');panel.id='library-preflight';
+    $('#library-summary').after(panel);
+  }
+  panel.replaceChildren();
+  panel.append(node('strong','独立预检'),node('span','已就绪 '+(data.preflight_ready || 0)+' 项','muted'));
+  if(lane?.job_id){
+    const meter=node('progress');meter.max=100;meter.value=lane.percent;
+    meter.setAttribute('aria-label','独立预检进度');
+    const filename=node('small',lane.name,'muted');filename.style.overflowWrap='anywhere';
+    panel.append(meter,node('span',(lane.paused?'暂停 · ':'')+lane.percent+'% · '+(scanStages[lane.stage] || '准备中')),filename);
+  }
+  setText('#library-concurrency-note',waitNotes[control.parallel_wait_reason] || '预检独立运行，单路转码，核验可并行，直播优先。');
   $('#library-apply-sort').disabled=historicalQueue.busy || historicalQueue.loading || !ready || !data.summary.queued || sortValue==='default';
   $('#library-apply-sort').title=sortValue==='default' ? '请先选择排序方式' : !ready ? '后台进程未连接，无法调整实际转码顺序' : !data.summary.queued ? '没有等待中的后台任务' : '按当前排序调整等待任务的实际转码顺序';
   const summary=$('#library-summary');summary.replaceChildren();
@@ -564,19 +611,42 @@ async function loadLibraryQueue(){
     title.append(node('div',job.name,'cell-title'),node('div',job.path,'cell-subtitle'));
     const status=node('td');
     const suspended=jobIsPaused(job,control);
-    status.append(job.retained_original?node('span','原片保留','status paused'):badge(suspended?'paused':job.status));
-    const workerPhase=(control.workers || []).find(item=>item.job_id===job.id)?.phase;
-    const taskProgress=data.progress_by_job?.[job.id] || (data.suspended_progress?.job_id===job.id ? data.suspended_progress : data.progress);
+    const workerPhase=(control.workers || []).find(item=>item.job_id===job.id)?.phase ||
+      (control.current_job_id===job.id ? control.phase : null);
+    const verifying=job.status==='running' && workerPhase==='verifying';
+    const scanState=data.progress_by_job?.[job.id];
+    const checking=scanState?.kind==='preflight' || job.status==='preflight';
+    const taskBadge=job.retained_original?node('span','原片保留','status paused'):badge(suspended?'paused':job.status);
+    if(checking)taskBadge.textContent=scanState?.stage==='ready'?'预检完成':scanState?.paused?'预检暂停':'预检中';
+    else if(verifying)taskBadge.textContent='核验中';
+    else if(!suspended && workerPhase==='preparing')taskBadge.textContent='准备转码';
+    status.append(taskBadge);
     if(suspended)status.append(node('div',workerPhase==='waiting_encoder'?'等待当前转码结束':workerPhase==='priority_wait'?'优先转码其他文件，进度保留':workerPhase==='paused'?'进度保留':'优先处理直播任务，进度保留','cell-subtitle'));
-    if(!suspended && workerPhase==='verifying')status.append(node('div',verificationLabel(taskProgress?.stage),'cell-subtitle'));
     if(control.priority_job_id===job.id)status.append(node('div','优先任务','cell-subtitle'));
     if(job.already_hevc)status.append(node('div','原文件已是 H.265','cell-subtitle'));
     if(job.retained_original)status.append(node('div','转码后未减小','cell-subtitle'));
     if(job.retry_requested)status.append(node('div','等待检查并重新排队','cell-subtitle'));
-    if(job.status==='running' && taskProgress?.job_id===job.id && taskProgress.percent!==null){
+    const taskProgress=data.progress_by_job?.[job.id] || (data.suspended_progress?.job_id===job.id ? data.suspended_progress : data.progress);
+    if(checking){
+      const bar=node('progress');bar.max=100;
+      if(Number.isFinite(scanState?.percent))bar.value=scanState.percent;
+      bar.setAttribute('aria-label','历史录像预检');
+      status.append(bar,node('div','预检 '+(Number.isFinite(scanState?.percent)?scanState.percent+'%':'等待进度')+' · '+(scanStages[scanState?.stage] || '等待读取'),'cell-subtitle'));
+    }else if(verifying){
+      const scan=taskProgress?.job_id===job.id && taskProgress.kind==='verification' ? taskProgress : null;
+      const progress=node('progress');progress.max=100;
+      if(Number.isFinite(scan?.percent))progress.value=scan.percent;
+      const label=scan?.percent===100?'整片解码 100%':Number.isFinite(scan?.percent)?'核验 '+scan.percent+'%':'准备核验';
+      progress.setAttribute('aria-label','历史录像'+label);
+      const stages={packet_check:'检查音视频包数',output_decode:'整片解码',audio_compare:'正在比对音轨',audio_decode:'正在核对音频时长',complete:'正在保存'};
+      const detail=Number.isFinite(scan?.processed_seconds) ?
+        '整片解码 '+Math.floor(scan.processed_seconds/60)+' / '+Math.ceil(scan.duration/60)+' 分钟' : stages[scan?.stage];
+      status.append(progress,node('div','预检 100% · 转码 100% · '+label,'cell-subtitle'));
+      if(detail)status.append(node('div',detail,'cell-subtitle'));
+    }else if(job.status==='running' && taskProgress?.job_id===job.id && taskProgress.kind!=='verification' && taskProgress.percent!==null){
       const progress=node('progress');progress.max=100;progress.value=taskProgress.percent;
-      progress.setAttribute('aria-label',(taskProgress.kind==='verification'?'历史录像已核验 ':'历史录像已转码 ')+taskProgress.percent+'%');
-      status.append(progress,node('div',taskProgress.percent+'%','cell-subtitle'));
+      progress.setAttribute('aria-label','历史录像已转码 '+taskProgress.percent+'%');
+      status.append(progress,node('div','预检 100% · 转码 '+taskProgress.percent+'%','cell-subtitle'));
     }
     const actions=node('div',null,'actions'), cell=node('td',null,'align-right');
     if(job.status==='queued'){

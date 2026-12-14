@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Persistent, single-worker post-recording queue for DouyinLiveRecorder."""
 import argparse
+from fractions import Fraction
+import re
 from contextlib import contextmanager
 import hashlib
 import json
@@ -179,12 +181,26 @@ def publication():
             yield db
 
 
+def probe_json(raw):
+    """Parse ffprobe JSON even when decoder warnings share the output stream."""
+    if isinstance(raw, (bytes, bytearray)):
+        raw = raw.decode('utf-8', errors='replace')
+    try:
+        return json.loads(raw)
+    except ValueError:
+        match = re.search(r'(?m)^\{', raw)
+        if match is None:
+            raise ValueError('ffprobe returned no JSON: ' + raw[-300:])
+        return json.JSONDecoder().raw_decode(raw[match.start():])[0]
+
+
 def probe(file):
     raw = process_output(
         ['ffprobe', '-v', 'error', '-show_entries',
-         'format=duration:stream=codec_type,codec_name,width,height,pix_fmt,color_range', '-of', 'json', str(file)],
+         'format=duration:stream=codec_type,codec_name,width,height,pix_fmt,color_range,avg_frame_rate',
+         '-of', 'json', str(file)],
         stderr=subprocess.STDOUT, timeout=120)
-    info = json.loads(raw)
+    info = probe_json(raw)
     videos = [s for s in info.get('streams', []) if s.get('codec_type') == 'video']
     if not videos:
         raise ValueError('No video stream')
@@ -200,7 +216,7 @@ def mapped_packet_counts(file):
         ['ffprobe', '-v', 'error', '-count_packets', '-show_entries',
          'stream=codec_type,nb_read_packets', '-of', 'json', str(file)],
         stderr=subprocess.STDOUT, timeout=1800, **process_options())
-    streams = json.loads(raw).get('streams', [])
+    streams = probe_json(raw).get('streams', [])
     videos = [s for s in streams if s.get('codec_type') == 'video']
     if not videos:
         raise ValueError('Full-file verification found no video stream')
@@ -237,7 +253,7 @@ def mapped_stream_timings(file):
         ['ffprobe', '-v', 'error', '-show_entries',
          'format=duration:stream=codec_type,start_time,duration', '-of', 'json', str(file)],
         stderr=subprocess.STDOUT, timeout=120, **process_options())
-    info = json.loads(raw)
+    info = probe_json(raw)
     streams = info.get('streams', [])
     videos = [s for s in streams if s.get('codec_type') == 'video']
     if not videos:
@@ -335,7 +351,9 @@ def unchanged(file, job):
     return stat.st_size == job['size'] and stat.st_mtime_ns == job['mtime']
 
 
-def encode(job, *, destination_override=None, preserve_streams=False, verify_output=None):
+def encode(job, *, destination_override=None, preserve_streams=False,
+           normalize_video_packets=False, normalize_audio_clock=None,
+           verify_output=None):
     with connect() as db:
         record = merge_queue.merge_job(db, job['id'])
     if record:
@@ -388,6 +406,35 @@ def encode(job, *, destination_override=None, preserve_streams=False, verify_out
     cmd += ['-i', str(source)]
     cmd += ['-map', '0', '-c', 'copy'] if preserve_streams else ['-map', '0:v:0', '-map', '0:a?']
     cmd += ['-map_metadata', '0', '-c:v', mode, '-c:a', 'copy', '-fps_mode', 'passthrough']
+    if normalize_audio_clock:
+        if not preserve_streams or audio_count != 1:
+            raise ValueError('Audio packet timestamp repair requires one preserved AAC stream')
+        if normalize_audio_clock.get('kind') != 'aac_1024_sample_clock':
+            raise ValueError('Unsupported audio packet timestamp repair')
+        try:
+            sample_rate = int(normalize_audio_clock['sample_rate'])
+        except (KeyError, TypeError, ValueError):
+            raise ValueError('Audio sample rate is not usable for timestamp repair')
+        if sample_rate <= 0:
+            raise ValueError('Audio sample rate is outside the supported range')
+        method = normalize_audio_clock.get('method', 'packet_cfr')
+        if method == 'packet_cfr':
+            cmd += [
+                '-bsf:a',
+                f'setts=ts=N*1024:time_base=1/{sample_rate}',
+                '-movie_timescale',
+                str(sample_rate * 100),
+            ]
+        elif method == 'decoded_monotonic':
+            cmd += [
+                '-af', 'asetpts=N/SR/TB',
+                '-c:a', 'aac',
+                '-b:a', '192k',
+                '-movie_timescale',
+                str(sample_rate * 100),
+            ]
+        else:
+            raise ValueError('Unsupported AAC timestamp repair method')
     if preserve_streams and mode != 'copy':
         # Batch VFR inputs can contain frame gaps smaller than 1/framerate.
         # Preserve those timestamps in the actual encoder too; repairing only
@@ -418,6 +465,21 @@ def encode(job, *, destination_override=None, preserve_streams=False, verify_out
     elif mode == 'hevc_amf':
         cmd += ['-quality','balanced','-rc','cqp','-qp_i',str(cfg['qsv_quality']),
                 '-qp_p',str(cfg['qsv_quality']),'-pix_fmt','yuv420p']
+    if normalize_video_packets:
+        if not preserve_streams or mode not in ('hevc_qsv', 'libx265'):
+            raise ValueError('Video packet timestamp repair is unsupported for this encoder')
+        try:
+            numerator, denominator = video['avg_frame_rate'].split('/', 1)
+            rate = Fraction(int(numerator), int(denominator))
+            time_base = Fraction(1, 1) / rate
+        except (AttributeError, ValueError, ZeroDivisionError):
+            raise ValueError('Video frame rate is not usable for timestamp repair')
+        if rate <= 0 or rate > 120:
+            raise ValueError('Video frame rate is outside the supported repair range')
+        cmd += [
+            '-bsf:v',
+            f'setts=time_base={time_base.numerator}/{time_base.denominator}:ts=N',
+        ]
     if expected_codec == 'hevc' and destination.suffix.lower() == '.mp4':
         cmd += ['-tag:v', 'hvc1']
     cmd += ['-avoid_negative_ts', 'make_zero']
@@ -460,7 +522,23 @@ def encode(job, *, destination_override=None, preserve_streams=False, verify_out
             raise ValueError('Output dimensions changed')
         if output_audio_count != audio_count:
             raise ValueError('Audio stream count changed')
-        verify_duration(source, temporary, original_duration, duration)
+        if normalize_audio_clock:
+            expected_duration = float(
+                normalize_audio_clock['expected_duration_seconds']
+            )
+            source_duration = float(
+                normalize_audio_clock['source_container_duration_seconds']
+            )
+            if abs(original_duration - source_duration) > 1.0:
+                raise ValueError('Source duration changed before audio timestamp repair')
+            tolerance = max(1.0, 2 * 1024 / sample_rate)
+            if abs(duration - expected_duration) > tolerance:
+                raise ValueError(
+                    'Audio timestamp repair duration differs: '
+                    f'expected={expected_duration:.3f}s output={duration:.3f}s'
+                )
+        elif not normalize_video_packets:
+            verify_duration(source, temporary, original_duration, duration)
         if verify_output is not None:
             verify_output(source, temporary)
         if not unchanged(source, job) or opened_by_ffmpeg(source):
